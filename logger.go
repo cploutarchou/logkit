@@ -154,7 +154,7 @@ func (l *Logger) Log(ctx context.Context, level Level, message string, fields Fi
 		case l.asyncCh <- e:
 		default:
 			// drop if queue full to keep non-blocking
-			l.metrics.Inc("loggix_dropped", 1)
+			l.metrics.Inc("logkit_dropped", 1)
 		}
 		return nil
 	}
@@ -173,14 +173,13 @@ func (l *Logger) dispatch(e *Entry) error {
 	if l.formatter != nil {
 		// If the primary hook is a console/file hook, they will format themselves.
 		// For hooks that expect raw payload (Kafka/ES/OTEL), they embed their own formatter.
-		// Nothing to do here; just let the hook handle the entry.
-		_ = l.formatter // keep field used to show configured but not used directly here
+		_ = l.formatter
 	}
 	err := l.hook.Fire(e.Context, e)
 	if err != nil {
-		l.metrics.Inc("loggix_errors", 1)
+		l.metrics.Inc("logkit_errors", 1)
 	} else {
-		l.metrics.Inc("loggix_emitted", 1)
+		l.metrics.Inc("logkit_emitted", 1)
 	}
 	return err
 }
