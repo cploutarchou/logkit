@@ -78,6 +78,11 @@ func (f *TextFormatter) Format(e *Entry) ([]byte, error) {
 // JSONFormatter outputs entries as JSON lines.
 type JSONFormatter struct{}
 
+// NewJSONFormatter returns a new JSONFormatter.
+func NewJSONFormatter() *JSONFormatter {
+	return &JSONFormatter{}
+}
+
 func (j JSONFormatter) ContentType() string { return "application/json" }
 
 func (j JSONFormatter) Format(e *Entry) ([]byte, error) {
