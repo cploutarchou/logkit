@@ -8,33 +8,25 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
-// RabbitMQHook publishes logs to RabbitMQ using an amqp091-go Channel.
-// Users have full control via the Publishing template and BuildPublishing.
 type RabbitMQHook struct {
 	Channel         *amqp.Channel
 	Exchange        string
-	ExchangeField   string // if set, use this field from Entry.Fields as exchange
-	RoutingKeyField string // if set, use this field from Entry.Fields as the routing key
+	ExchangeField   string
+	RoutingKeyField string
 	RoutingKeyFunc  func(*Entry) string
-	Formatter       Formatter // defaults to JSONFormatter
+	Formatter       Formatter
 
-	// Mandatory corresponds to the 'mandatory' flag on Publish.
 	Mandatory bool
 
-	// Publishing is a template used to build the final amqp.Publishing.
-	// Body will be overwritten with the formatted payload.
 	Publishing amqp.Publishing
 
-	// BuildPublishing allows per-entry customization. It receives the base
-	// Publishing (merged with defaults) and should return the final value.
-	// If nil, the base Publishing is used.
 	BuildPublishing func(ctx context.Context, e *Entry, body []byte, base amqp.Publishing) amqp.Publishing
 }
 
 func NewRabbitMQHook(ch *amqp.Channel, exchange string) *RabbitMQHook {
 	return &RabbitMQHook{
 		Channel:   ch,
-		Exchange:  exchange, // empty string allowed for default exchange
+		Exchange:  exchange,
 		Formatter: JSONFormatter{},
 		Publishing: amqp.Publishing{
 			ContentType:  "application/json",
@@ -56,7 +48,7 @@ func (h *RabbitMQHook) Fire(ctx context.Context, e *Entry) error {
 	if e == nil {
 		return errors.New("log entry is nil")
 	}
-	// Ensure formatter default even if the constructor not used.
+
 	if h.Formatter == nil {
 		h.Formatter = JSONFormatter{}
 	}
@@ -75,7 +67,6 @@ func (h *RabbitMQHook) Fire(ctx context.Context, e *Entry) error {
 		return err
 	}
 
-	// Determine exchange (allow default exchange when empty).
 	exchange := h.Exchange
 	if h.ExchangeField != "" && e.Fields != nil {
 		if v, ok := e.Fields[h.ExchangeField]; ok && v != nil {
