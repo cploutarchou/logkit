@@ -172,7 +172,7 @@ func (l *Logger) dispatch(e *Entry) error {
 	}
 	if l.formatter != nil {
 		// If the primary hook is a console/file hook, they will format themselves.
-		// For hooks that expect raw payload (Kafka/ES/OTEL), they embed their own formatter.
+		// For hooks that expect raw payload (Kafka/ES), they embed their own formatter.
 		_ = l.formatter
 	}
 	err := l.hook.Fire(e.Context, e)
