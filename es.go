@@ -231,6 +231,20 @@ func defaultHTTPTransport(_ *tls.Config) http.RoundTripper {
 
 // Fire enqueues the formatted entry for async send. Never blocks; drops on full.
 func (h *ElasticHook) Fire(ctx context.Context, e *Entry) error {
+	// Fallback: if no Index was parsed/provided but we have a concrete Endpoint,
+	// perform a direct HTTP POST compatible with the legacy behavior. This keeps
+	// examples/tests that pass a bare URL (without /index) working.
+	if h.Index == "" && strings.TrimSpace(h.Endpoint) != "" {
+		lh := &LegacyElasticHook{
+			Endpoint:  h.Endpoint,
+			Formatter: h.Formatter,
+			Header:    http.Header{},
+		}
+		for k, v := range h.Header {
+			lh.Header.Add(k, v)
+		}
+		return lh.Fire(ctx, e)
+	}
 	if h.Index == "" {
 		return errors.New("elasticsearch: Index is required")
 	}
