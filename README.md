@@ -4,19 +4,13 @@ Structured logging for Go. Each log entry goes to the outputs ("hooks") you choo
 
 ## Installation
 
-logkit needs Go 1.23 or later.
+logkit needs Go 1.26 or later.
 
 ```bash
 go get github.com/cploutarchou/logkit
 ```
 
-While this repository is private, set up Go to fetch it over SSH first:
-
-```bash
-# If you already use GOPRIVATE, add this path to its current value instead.
-go env -w GOPRIVATE=github.com/cploutarchou/logkit
-git config --global url."git@github.com:cploutarchou/logkit".insteadOf "https://github.com/cploutarchou/logkit"
-```
+This is a beta, so the API can still change before v1.0.0.
 
 All hooks live in one package, so importing logkit also brings in the Kafka, Elasticsearch and RabbitMQ clients, even if you only log to the console.
 
@@ -322,3 +316,7 @@ Run these from the repository root. None of them needs a server.
 | `go run ./examples/aggregation` | Counting levels and fields |
 | `go run ./examples/db/sql` | A custom hook that writes SQL inserts, using a mock database |
 | `go run ./examples/db/mongo` | A custom hook that inserts documents, using a mock collection |
+
+## License
+
+[MIT](LICENSE)
