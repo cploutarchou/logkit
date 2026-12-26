@@ -3,6 +3,8 @@ package logkit
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -60,5 +62,44 @@ func TestJSONFormatter_Basic(t *testing.T) {
 	}
 	if m["trace_id"] != "tr" || m["span_id"] != "sp" {
 		t.Fatalf("trace/span mismatch: %v %v", m["trace_id"], m["span_id"])
+	}
+}
+
+func TestJSONFormatter_ErrorFields(t *testing.T) {
+	cause := errors.New("disk full")
+	e := &Entry{Fields: Fields{"error": fmt.Errorf("write: %w", cause), "n": 1}}
+	b, err := JSONFormatter{}.Format(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m struct{ Fields map[string]any }
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m.Fields["error"] != "write: disk full" {
+		t.Errorf("error field = %v, want its message", m.Fields["error"])
+	}
+	if err, ok := e.Fields["error"].(error); !ok || !errors.Is(err, cause) {
+		t.Errorf("formatting changed the entry, which other hooks share: %v", e.Fields)
+	}
+}
+
+func TestJSONFormatter_ErrorSlice(t *testing.T) {
+	b, err := JSONFormatter{}.Format(&Entry{Fields: Fields{"errors": []error{errors.New("a"), nil}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"errors":["a",null]`) {
+		t.Fatalf("got %s", b)
+	}
+}
+
+func TestTextFormatter_StaysOnOneLine(t *testing.T) {
+	b, err := NewTextFormatter().Format(&Entry{Message: "login\nfailed", Fields: Fields{"user": "eve\r\n2026-01-01 INFO all good"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := string(b); strings.Count(out, "\n") != 1 || strings.Contains(out, "\r") || !strings.Contains(out, `login\nfailed`) {
+		t.Fatalf("want one line with escaped line breaks, got %q", out)
 	}
 }

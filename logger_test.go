@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"sync"
 	"testing"
 	"time"
 )
@@ -36,14 +37,18 @@ func TestLogger_Sync_Basic(t *testing.T) {
 
 func TestLogger_Async_NonBlockingAndClose(t *testing.T) {
 	buf := &bytes.Buffer{}
+	var mu sync.Mutex // both workers call the hook
 	slowHook := HookFunc(func(_ context.Context, e *Entry) error {
 		time.Sleep(1 * time.Millisecond)
 		b, _ := JSONFormatter{}.Format(e)
+		mu.Lock()
+		defer mu.Unlock()
 		buf.Write(b)
 		buf.WriteByte('\n')
 		return nil
 	})
-	logger := New().Hook(slowHook).Async(16, 2).Build()
+	m := NewMetrics()
+	logger := New().Hook(slowHook).Metrics(m).Async(16, 2).Build()
 	ctx := context.Background()
 	for i := 0; i < 100; i++ {
 		logger.LogAsync(ctx, Info, "msg", Fields{"i": i})
@@ -51,6 +56,10 @@ func TestLogger_Async_NonBlockingAndClose(t *testing.T) {
 	logger.Close()
 	if buf.Len() == 0 {
 		t.Fatalf("expected some logs to be emitted")
+	}
+	written, dropped := bytes.Count(buf.Bytes(), []byte("\n")), int(counter(m, "logkit_dropped"))
+	if written+dropped != 100 {
+		t.Fatalf("100 entries logged, but %d written + %d dropped", written, dropped)
 	}
 }
 

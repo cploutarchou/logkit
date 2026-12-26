@@ -1,10 +1,7 @@
-//go:build examples
-
 package main
 
 import (
 	"context"
-	"time"
 
 	"github.com/cploutarchou/logkit"
 )
@@ -15,11 +12,9 @@ func main() {
 		Hook(logkit.NewConsoleHook(logkit.JSONFormatter{})).
 		Async(1024, 2).
 		Build()
-	defer logger.Close()
+	defer logger.Close() // writes the entries that are still queued
 
 	for i := 0; i < 5; i++ {
 		logger.LogAsync(context.Background(), logkit.Info, "async message", logkit.Fields{"i": i})
 	}
-	// Give workers some time to flush before process exit in example.
-	time.Sleep(200 * time.Millisecond)
 }

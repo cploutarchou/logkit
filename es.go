@@ -8,9 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,9 +21,9 @@ import (
 
 // ElasticHook sends logs to Elasticsearch using the official client.
 // It operates asynchronously: Fire enqueues entries, and a background worker
-// performs indexing using either per-document indexing or the bulk API.
+// sends them with the bulk API, either in batches or one by one.
 //
-// Compatible with Elasticsearch 7.x and 8.x servers when using the v8 client.
+// Compatible with Elasticsearch 7.14+ and 8.x servers when using the v8 client.
 //
 // Features:
 // - Async background I/O with bounded queue; non-blocking Fire (drops on full).
@@ -58,37 +58,53 @@ type ElasticHook struct {
 	RetryMax        int                         // retry attempts for bulk/index calls (default 2)
 	RetryWaitMin    time.Duration               // initial backoff (default 200ms)
 	RetryWaitMax    time.Duration               // max backoff (default 2s)
+	RequestTimeout  time.Duration               // limit for one request (default 30s)
 	OnError         func(error)                 // optional error handler
-	OnDrop          func(*Entry)                // called when the queue is full and entry is dropped
+	OnDrop          func(*Entry)                // called when the queue is full, and for what is left in it when Close gives up
 	ExtraMetaFn     func(*Entry) map[string]any // optional: enrich index action meta per entry
 
 	// Bulk configuration
-	UseBulk          bool
+	UseBulk          bool          // send entries in batches; otherwise each one gets its own request
 	FlushActions     int           // flush when buffered items reach this count
 	FlushBytes       int           // flush when buffered bytes reach this value
 	FlushInterval    time.Duration // flush periodically
-	BulkWorkers      int           // parallel bulk workers (>=1). Default 1.
+	BulkWorkers      int           // parallel requests (>=1). Default 1.
 	BulkQueueSize    int           // channel capacity. Default 4096
 	MaxInFlightBulks int           // limit concurrent bulk requests. Default = BulkWorkers
 
+	CloseTimeout time.Duration // how long Close tries to send queued entries. Default 5s
+
 	// Legacy convenience: If user called NewElasticHook("http://host:9200/index/_doc")
 	// we'll parse into Addresses and Index. DocumentType is not used by ES v8.
+	// Without an Index, each entry is posted to Endpoint while the caller waits. That is why
+	// there are no retries then unless RetryMax is set, and why RequestTimeout is 5s by default.
 	Endpoint string
 
 	// internals
-	startOnce     sync.Once
-	closeOnce     sync.Once
-	ensureIdxOnce sync.Once
-	ctx           context.Context
-	cancel        context.CancelFunc
+	startOnce sync.Once
+	startErr  error // why the hook can't send, if it can't
+	closing   closer
+	ctx       context.Context // cancelled when Close gives up
+	cancel    context.CancelFunc
+	queue     *queue[bulkItem]
+	unsent    chan []bulkItem // when the worker ends, it returns what it didn't send here
+	wg        sync.WaitGroup
+	handlers  handlers
 
-	entryCh chan bulkItem
-	wg      sync.WaitGroup
+	indexMu    sync.Mutex
+	indexReady bool // AutoCreateIndex has nothing left to do
+
+	legacyOnce sync.Once
+	legacy     *LegacyElasticHook // sends entries if there is no Index, see Fire
 }
 
+var errElasticClosed = errors.New("elasticsearch: hook is closed")
+
+// bulkItem is an entry on its way to Elasticsearch.
 type bulkItem struct {
-	meta map[string]any // action metadata for bulk; includes _index (and optional pipeline)
-	src  []byte         // serialized document (formatter output)
+	entry  *Entry // for OnDrop, if that is set
+	action []byte // the line that says where and how to store the document
+	src    []byte // serialized document (formatter output) on one line
 }
 
 // NewElasticHook maintains the old signature but now initializes an ES-backed hook.
@@ -96,18 +112,14 @@ type bulkItem struct {
 // Otherwise, treat the whole string as a base address; user must set Index later.
 func NewElasticHook(endpoint string) *ElasticHook {
 	h := &ElasticHook{
-		Endpoint:         endpoint,
-		Formatter:        JSONFormatter{},
-		RetryMax:         2,
-		RetryWaitMin:     200 * time.Millisecond,
-		RetryWaitMax:     2 * time.Second,
-		UseBulk:          true,
-		FlushActions:     1000,
-		FlushBytes:       1 << 20, // 1 MiB
-		FlushInterval:    2 * time.Second,
-		BulkWorkers:      1,
-		BulkQueueSize:    4096,
-		MaxInFlightBulks: 1,
+		Endpoint:      endpoint,
+		Formatter:     JSONFormatter{},
+		UseBulk:       true,
+		FlushActions:  1000,
+		FlushBytes:    1 << 20, // 1 MiB
+		FlushInterval: 2 * time.Second,
+		BulkWorkers:   1,
+		BulkQueueSize: 4096,
 	}
 	h.parseEndpoint(endpoint)
 	return h
@@ -116,19 +128,15 @@ func NewElasticHook(endpoint string) *ElasticHook {
 // NewElasticHookWithClient allows injecting a pre-configured client and index.
 func NewElasticHookWithClient(es *elasticsearch.Client, index string) *ElasticHook {
 	return &ElasticHook{
-		es:               es,
-		Index:            index,
-		Formatter:        JSONFormatter{},
-		RetryMax:         2,
-		RetryWaitMin:     200 * time.Millisecond,
-		RetryWaitMax:     2 * time.Second,
-		UseBulk:          true,
-		FlushActions:     1000,
-		FlushBytes:       1 << 20,
-		FlushInterval:    2 * time.Second,
-		BulkWorkers:      1,
-		BulkQueueSize:    4096,
-		MaxInFlightBulks: 1,
+		es:            es,
+		Index:         index,
+		Formatter:     JSONFormatter{},
+		UseBulk:       true,
+		FlushActions:  1000,
+		FlushBytes:    1 << 20,
+		FlushInterval: 2 * time.Second,
+		BulkWorkers:   1,
+		BulkQueueSize: 4096,
 	}
 }
 
@@ -141,9 +149,9 @@ func (h *ElasticHook) parseEndpoint(endpoint string) {
 		}
 		return
 	}
-	// Extract base and potential index
-	base := fmt.Sprintf("%s://%s", u.Scheme, u.Host)
-	h.Addresses = []string{base}
+	// Extract base (with the login, if there is one) and potential index
+	base := url.URL{Scheme: u.Scheme, User: u.User, Host: u.Host}
+	h.Addresses = []string{base.String()}
 	// Expect path like /index/_doc or /index
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
 	if len(parts) > 0 && parts[0] != "" {
@@ -151,9 +159,9 @@ func (h *ElasticHook) parseEndpoint(endpoint string) {
 	}
 }
 
-// prepareClient lazily constructs the ES client and starts workers.
+// prepareClientAndStart constructs the ES client and starts workers on first use. If that
+// isn't possible, it returns the reason every time, so that no entry is lost silently.
 func (h *ElasticHook) prepareClientAndStart() error {
-	var prepErr error
 	h.startOnce.Do(func() {
 		// Build client if not provided
 		if h.es == nil {
@@ -163,34 +171,27 @@ func (h *ElasticHook) prepareClientAndStart() error {
 				Username:  h.Username,
 				Password:  h.Password,
 				APIKey:    h.APIKey,
+
+				DisableRetry: true, // the hook does this itself, see retry
 			}
 
-			// Convert our custom headers to http.Header
-			if len(h.Header) > 0 {
-				header := http.Header{}
-				for k, v := range h.Header {
-					header.Add(strings.TrimSpace(k), v)
-				}
-				cfg.Header = header
-			}
-
-			// Bearer token support
+			// Bearer token support. h.Header is set on each request instead, because that
+			// also works with a client that was passed in.
 			if tok := strings.TrimSpace(h.BearerToken); tok != "" {
-				if cfg.Header == nil {
-					cfg.Header = http.Header{}
-				}
-				cfg.Header.Set("Authorization", "Bearer "+tok)
+				cfg.Header = http.Header{"Authorization": {"Bearer " + tok}}
 			}
 
 			// Custom Transport/TLS
 			if h.Transport != nil {
 				cfg.Transport = h.Transport
 			} else if h.TLSConfig != nil {
-				cfg.Transport = defaultHTTPTransport(h.TLSConfig)
+				cfg.Transport = tlsTransport(h.TLSConfig)
+			} else if _, ok := http.DefaultTransport.(*http.Transport); !ok {
+				cfg.Transport = http.DefaultTransport // wrapped by the program; the client only accepts it like this
 			}
 			es, err := elasticsearch.NewClient(cfg)
 			if err != nil {
-				prepErr = err
+				h.startErr = err
 				return
 			}
 			h.es = es
@@ -203,7 +204,8 @@ func (h *ElasticHook) prepareClientAndStart() error {
 		if qSize <= 0 {
 			qSize = 4096
 		}
-		h.entryCh = make(chan bulkItem, qSize)
+		h.queue = newQueue[bulkItem](qSize)
+		h.unsent = make(chan []bulkItem, 1)
 
 		if h.BulkWorkers <= 0 {
 			h.BulkWorkers = 1
@@ -212,38 +214,73 @@ func (h *ElasticHook) prepareClientAndStart() error {
 			h.MaxInFlightBulks = h.BulkWorkers
 		}
 
-		// Start bulk or single workers
-		if h.UseBulk {
-			h.startBulkWorkers()
-		} else {
-			h.startIndexWorkers()
-		}
+		h.startWorker()
 	})
-	return prepErr
+	return h.startErr
 }
 
-// Build a default HTTP transport with TLS config applied.
-// If tlsCfg is nil, return nil to let client use its default transport.
-func defaultHTTPTransport(_ *tls.Config) http.RoundTripper {
-	// Rely on elastic client's defaults; users can provide a custom Transport if needed.
-	return nil
+// tlsTransport returns Go's default HTTP transport with the given TLS settings.
+func tlsTransport(cfg *tls.Config) *http.Transport {
+	tr, ok := http.DefaultTransport.(*http.Transport)
+	if ok {
+		tr = tr.Clone()
+	} else { // the program replaced the default transport
+		tr = &http.Transport{Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true}
+	}
+	tr.TLSClientConfig = cfg.Clone() // the transport changes its config
+	return tr
+}
+
+// legacyHook returns a hook that posts to Endpoint with the same login and TLS settings.
+func (h *ElasticHook) legacyHook() *LegacyElasticHook {
+	h.legacyOnce.Do(func() {
+		h.legacy = &LegacyElasticHook{
+			Endpoint:    h.Endpoint,
+			Formatter:   h.Formatter,
+			Header:      h.requestHeader(),
+			Username:    h.Username,
+			Password:    h.Password,
+			APIKey:      h.APIKey,
+			BearerToken: h.BearerToken,
+			TLSConfig:   h.TLSConfig,
+
+			RetryMax:     h.RetryMax,
+			RetryWaitMin: h.RetryWaitMin,
+			RetryWaitMax: h.RetryWaitMax,
+		}
+		timeout := h.RequestTimeout
+		if timeout <= 0 {
+			timeout = legacyTimeout
+		}
+		h.legacy.Client = &http.Client{Timeout: timeout, Transport: h.Transport}
+		if h.Transport != nil {
+			h.legacy.TLSConfig = nil // the transport has its own
+		}
+	})
+	return h.legacy
+}
+
+// requestHeader returns the custom headers for one request.
+func (h *ElasticHook) requestHeader() http.Header {
+	header := http.Header{}
+	for k, v := range h.Header {
+		header.Add(strings.TrimSpace(k), v)
+	}
+	return header
 }
 
 // Fire enqueues the formatted entry for async send. Never blocks; drops on full.
+// It returns an error if the hook is misconfigured or closed. Problems with delivering
+// entries go to OnError.
 func (h *ElasticHook) Fire(ctx context.Context, e *Entry) error {
 	// Fallback: if no Index was parsed/provided but we have a concrete Endpoint,
 	// perform a direct HTTP POST compatible with the legacy behavior. This keeps
 	// examples/tests that pass a bare URL (without /index) working.
 	if h.Index == "" && strings.TrimSpace(h.Endpoint) != "" {
-		lh := &LegacyElasticHook{
-			Endpoint:  h.Endpoint,
-			Formatter: h.Formatter,
-			Header:    http.Header{},
+		if h.closing.called() {
+			return errElasticClosed
 		}
-		for k, v := range h.Header {
-			lh.Header.Add(k, v)
-		}
-		return lh.Fire(ctx, e)
+		return h.legacyHook().Fire(ctx, e)
 	}
 	if h.Index == "" {
 		return errors.New("elasticsearch: Index is required")
@@ -252,7 +289,7 @@ func (h *ElasticHook) Fire(ctx context.Context, e *Entry) error {
 		return err
 	}
 
-	body, err := h.Formatter.Format(e)
+	body, err := orJSON(h.Formatter).Format(e)
 	if err != nil {
 		return err
 	}
@@ -272,133 +309,70 @@ func (h *ElasticHook) Fire(ctx context.Context, e *Entry) error {
 		}
 	}
 
-	item := bulkItem{meta: meta, src: body}
+	// Entries share a request, so make sure that this one can't break it for the others.
+	operation := "create" // the only one that data streams accept
+	if meta["_id"] != nil {
+		operation = "index" // replaces the document instead of failing if it is sent twice
+	}
+	action, err := json.Marshal(map[string]any{operation: meta})
+	if err != nil {
+		return fmt.Errorf("elasticsearch: invalid metadata: %w", err)
+	}
+	var doc bytes.Buffer // also a copy, because the formatter may use its buffer again
+	if err := json.Compact(&doc, body); err != nil {
+		return fmt.Errorf("elasticsearch: the formatted entry is not JSON: %w", err)
+	}
 
-	select {
-	case h.entryCh <- item:
-		// enqueued
-	default:
-		// queue full -> drop
-		if h.OnDrop != nil {
-			h.OnDrop(e)
-		}
-		// Best-effort error exposure
-		h.emitErr(errors.New("elasticsearch: entry dropped (queue full)"))
+	item := bulkItem{action: action, src: doc.Bytes()}
+	if h.OnDrop != nil {
+		item.entry = e.detached()
+	}
+	err = h.queue.add(item)
+	if errors.Is(err, errQueueClosed) {
+		return errElasticClosed
+	}
+	if err != nil {
+		h.handlers.queueFull(e, errors.New("elasticsearch: entry dropped (queue full)"), h.OnDrop, h.OnError)
 	}
 	return nil
 }
 
-// Close flushes buffers and stops background workers.
+// Close sends the entries that are still queued, then stops the background workers. If that
+// takes longer than CloseTimeout, it gives up, reports that to OnError, and passes what is
+// left in the queue to OnDrop.
 func (h *ElasticHook) Close() error {
-	var err error
-	h.closeOnce.Do(func() {
-		if h.cancel != nil {
-			h.cancel()
+	limit := h.CloseTimeout
+	if limit <= 0 {
+		limit = defaultCloseTimeout
+	}
+	h.closing.run(limit, func() {
+		defer h.handlers.muted.Store(true)
+		// If nothing was logged yet, this stops the hook from starting later.
+		h.startOnce.Do(func() { h.startErr = errElasticClosed })
+		if h.queue == nil {
+			return
 		}
-		if h.entryCh != nil {
-			close(h.entryCh)
+		h.queue.close()
+		if !waitAtMost(&h.wg, limit) {
+			h.emitErr(fmt.Errorf("elasticsearch: gave up closing after %v, some entries were not sent", limit))
+			h.cancel() // ends the worker and the requests that are still running
+			h.drop(<-h.unsent...)
+			for it := range h.queue.items {
+				h.drop(it)
+			}
+			waitAtMost(&h.wg, time.Second)
 		}
-		h.wg.Wait()
+		h.cancel()
 	})
-	return err
+	return nil
 }
 
-// startIndexWorkers sends each document individually using the Index API.
-func (h *ElasticHook) startIndexWorkers() {
-	workers := h.BulkWorkers
-	if workers <= 0 {
-		workers = 1
-	}
-	for i := 0; i < workers; i++ {
-		h.wg.Add(1)
-		go func() {
-			defer h.wg.Done()
-			h.ensureIdxOnce.Do(func() {
-				if h.AutoCreateIndex {
-					if err := h.ensureIndex(h.ctx); err != nil {
-						h.emitErr(err)
-					}
-				}
-			})
-			for item := range h.entryCh {
-				h.indexOne(h.ctx, item)
-			}
-		}()
-	}
-}
-
-func (h *ElasticHook) indexOne(ctx context.Context, it bulkItem) {
-	req := esapi.IndexRequest{
-		Index: fmt.Sprint(it.meta["_index"]),
-		Body:  bytes.NewReader(it.src),
-		Pipeline: func() string {
-			if v, ok := it.meta["pipeline"].(string); ok && v != "" {
-				return v
-			}
-			return ""
-		}(),
-	}
-	// Optional headers for IndexRequest
-	if len(h.Header) > 0 {
-		header := http.Header{}
-		for k, v := range h.Header {
-			header.Add(k, v)
-		}
-		req.Header = header
-	}
-
-	var err error
-	for attempt := 0; attempt <= maxInt(h.RetryMax, 2); attempt++ {
-		resp, e := req.Do(ctx, h.es)
-		err = e
-		if err == nil {
-			defer resp.Body.Close()
-			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				return
-			}
-			// Retry on transient codes
-			if shouldRetryStatus(resp.StatusCode) {
-				time.Sleep(backoff(attempt, h.RetryWaitMin, h.RetryWaitMax))
-				continue
-			}
-			// read body once for context
-			b, _ := io.ReadAll(resp.Body)
-			err = fmt.Errorf("elasticsearch: index status %s: %s", resp.Status(), string(b))
-		} else if isTempNetErr(err) {
-			time.Sleep(backoff(attempt, h.RetryWaitMin, h.RetryWaitMax))
-			continue
-		}
-		break
-	}
-	if err != nil {
-		h.emitErr(err)
-	}
-}
-
-func (h *ElasticHook) bulkOptions() []func(*esapi.BulkRequest) {
-	var opts []func(*esapi.BulkRequest)
-	// Headers
-	if len(h.Header) > 0 {
-		header := http.Header{}
-		for k, v := range h.Header {
-			header.Add(k, v)
-		}
-		opts = append(opts, func(r *esapi.BulkRequest) {
-			r.Header = header
-		})
-	}
-	return opts
-}
-
-// startBulkWorkers runs buffering + bulk flushing with configurable thresholds.
-func (h *ElasticHook) startBulkWorkers() {
-	type batch struct {
-		buf      bytes.Buffer
-		actions  int
-		bytes    int
-		lastSend time.Time
-	}
+// startWorker starts the goroutine that takes entries from the queue and sends them.
+func (h *ElasticHook) startWorker() {
 	flushActions := maxInt(h.FlushActions, 1000)
+	if !h.UseBulk {
+		flushActions = 1
+	}
 	flushBytes := maxInt(h.FlushBytes, 1<<20)
 	flushInterval := h.FlushInterval
 	if flushInterval <= 0 {
@@ -410,247 +384,304 @@ func (h *ElasticHook) startBulkWorkers() {
 	h.wg.Add(1)
 	go func() {
 		defer h.wg.Done()
-		var b batch
+		var batch []bulkItem
+		defer func() { h.unsent <- batch }()
+		size := 0
 		ticker := time.NewTicker(flushInterval)
 		defer ticker.Stop()
 
-		// Ensure index exists first (once)
-		h.ensureIdxOnce.Do(func() {
-			if h.AutoCreateIndex {
-				if err := h.ensureIndex(h.ctx); err != nil {
-					h.emitErr(err)
-				}
-			}
-		})
-
+		// flush sends the batch, or keeps it if Close has given up.
 		flush := func() {
-			if b.actions == 0 {
+			if len(batch) == 0 {
 				return
 			}
-			payload := b.buf.Bytes()
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-h.ctx.Done():
+			}
+			if h.ctx.Err() != nil {
+				return
+			}
+			items := batch
+			batch, size = nil, 0
 			h.wg.Add(1)
-			go func(data []byte, actions int) {
+			go func() {
 				defer h.wg.Done()
 				defer func() { <-sem }()
-				h.bulkSend(h.ctx, data, actions)
-			}(append([]byte{}, payload...), b.actions) // copy
-			// reset
-			b.buf.Reset()
-			b.actions = 0
-			b.bytes = 0
-			b.lastSend = time.Now()
+				h.bulkSend(h.ctx, items)
+			}()
 		}
 
-		// Helper function to write NDJSON within this scope
-		writeNDJSON := func(batch *batch, it bulkItem) {
-			// meta line: {"index":{"_index":"...","pipeline":"..."}}
-			metaLine := map[string]any{"index": it.meta}
-			enc, _ := json.Marshal(metaLine)
-			batch.buf.Write(enc)
-			batch.buf.WriteByte('\n')
-			// source line
-			batch.buf.Write(it.src)
-			batch.buf.WriteByte('\n')
-			batch.actions++
-			batch.bytes += len(enc) + 1 + len(it.src) + 1
-		}
-
-		for {
+		for h.ctx.Err() == nil {
 			select {
 			case <-h.ctx.Done():
-				// drain remaining items
-				drained := true
-				for drained {
-					select {
-					case it, ok := <-h.entryCh:
-						if !ok {
-							drained = false
-							break
-						}
-						writeNDJSON(&b, it)
-					default:
-						drained = false
-					}
-				}
-				flush()
-				return
-			case it, ok := <-h.entryCh:
-				if !ok {
+			case it, ok := <-h.queue.items:
+				if !ok { // closed, and nothing left to read
 					flush()
 					return
 				}
-				writeNDJSON(&b, it)
-
-				if b.actions >= flushActions || b.bytes >= flushBytes {
+				batch = append(batch, it)
+				size += len(it.action) + len(it.src) + 2 // and their line breaks
+				if len(batch) >= flushActions || size >= flushBytes {
 					flush()
 				}
 			case <-ticker.C:
-				if time.Since(b.lastSend) >= flushInterval {
-					flush()
-				}
+				flush()
 			}
 		}
 	}()
 }
 
-// Define batch type properly outside of the function scope
-type batch struct {
-	buf      bytes.Buffer
-	actions  int
-	bytes    int
-	lastSend time.Time
+// retry calls send until it succeeds, fails for good, or runs out of attempts. An attempt only
+// counts as failed when none of the addresses could be reached.
+func (h *ElasticHook) retry(ctx context.Context, send func(context.Context) error) error {
+	closing := h.queue.done
+	for attempt := 0; ; attempt++ {
+		err := h.attempt(ctx, send)
+		for other := 1; other < len(h.Addresses) && isConnectionError(err); other++ {
+			err = h.attempt(ctx, send) // the client moves on to the next address
+		}
+		if err == nil || attempt >= maxInt(h.RetryMax, 2) || !isTransient(err) {
+			return err
+		}
+		select {
+		case <-time.After(backoff(attempt, h.RetryWaitMin, h.RetryWaitMax)):
+		case <-closing:
+			// Close is waiting, so try again right away, but only once and without counting it.
+			closing = nil
+			attempt--
+		case <-ctx.Done():
+			return err
+		}
+	}
 }
 
-func (h *ElasticHook) bulkSend(ctx context.Context, data []byte, actions int) {
-	var err error
-	for attempt := 0; attempt <= maxInt(h.RetryMax, 2); attempt++ {
-		resp, e := h.es.Bulk(bytes.NewReader(data), h.bulkOptions()...)
-		err = e
-		if err == nil {
-			func() {
-				defer resp.Body.Close()
-				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-					// Inspect items for partial failures
-					var br struct {
-						Errors bool `json:"errors"`
-						Items  []map[string]struct {
-							Status int            `json:"status"`
-							Error  map[string]any `json:"error"`
-						} `json:"items"`
-					}
-					_ = json.NewDecoder(resp.Body).Decode(&br)
-					if br.Errors {
-						// best-effort summary
-						var fails int
-						for _, item := range br.Items {
-							if idx, ok := item["index"]; ok && idx.Status >= 300 {
-								fails++
-							}
-						}
-						if fails > 0 {
-							h.emitErr(fmt.Errorf("elasticsearch: bulk partial failure: %d/%d failed", fails, actions))
-						}
-					}
-					err = nil
-					return
-				}
-				// Retry on transient
-				if shouldRetryStatus(resp.StatusCode) {
-					err = fmt.Errorf("bulk transient status %s", resp.Status())
-					return
-				}
-				body, _ := io.ReadAll(resp.Body)
-				err = fmt.Errorf("elasticsearch: bulk status %s: %s", resp.Status(), string(body))
-			}()
-		}
-		if err == nil {
-			return
-		}
-		if isTempNetErr(err) || strings.Contains(err.Error(), "transient") {
-			time.Sleep(backoff(attempt, h.RetryWaitMin, h.RetryWaitMax))
-			continue
-		}
-		break
+// attempt calls send once, with a time limit. Before that, it makes sure that the index exists.
+func (h *ElasticHook) attempt(ctx context.Context, send func(context.Context) error) error {
+	limit := h.RequestTimeout
+	if limit <= 0 {
+		limit = 30 * time.Second
 	}
-	if err != nil {
-		h.emitErr(err)
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	if err := h.prepareIndex(ctx); err != nil {
+		return err
 	}
+	return send(ctx)
+}
+
+// prepareIndex creates the index if AutoCreateIndex asks for it. It returns an error only if
+// it makes sense to try again. Otherwise the entries are sent anyway, because they may still
+// be accepted, for example if the index exists but the user isn't allowed to look it up.
+func (h *ElasticHook) prepareIndex(ctx context.Context) error {
+	if !h.AutoCreateIndex {
+		return nil
+	}
+	h.indexMu.Lock()
+	defer h.indexMu.Unlock()
+	if h.indexReady {
+		return nil
+	}
+	err := h.ensureIndex(ctx)
+	if isTransient(err) {
+		return err
+	}
+	h.indexReady = true
+	h.emitErr(err)
+	return nil
+}
+
+// statusError is a reply from Elasticsearch that isn't a success.
+type statusError struct {
+	op, body string
+	code     int
+}
+
+func (e *statusError) Error() string {
+	return fmt.Sprintf("elasticsearch: %s status %d %s: %s", e.op, e.code, http.StatusText(e.code), e.body)
+}
+
+func checkStatus(op string, code int, body io.Reader) error {
+	if code >= 200 && code < 300 {
+		return nil
+	}
+	text, _ := io.ReadAll(body)
+	return &statusError{op: op, code: code, body: string(text)}
+}
+
+// closeBody closes a reply. It reads a short rest first, because the connection can't be used
+// again otherwise. Without a length, the server may keep the reply open, so don't wait for it.
+func closeBody(header http.Header, body io.ReadCloser) {
+	if n, err := strconv.Atoi(header.Get("Content-Length")); err == nil && n <= 64<<10 {
+		_, _ = io.Copy(io.Discard, body)
+	}
+	_ = body.Close()
+}
+
+// permanentError is an error that trying again can't fix.
+type permanentError struct{ error }
+
+// isTransient reports whether it makes sense to try again. For errors it doesn't know, it does:
+// storing an entry twice is better than losing it.
+func isTransient(err error) bool {
+	var status *statusError
+	if errors.As(err, &status) {
+		// Elasticsearch also refuses valid logins with 401 for a while when it starts.
+		return shouldRetryStatus(status.code) || status.code == http.StatusUnauthorized
+	}
+	var permanent permanentError
+	var certificate *tls.CertificateVerificationError
+	return err != nil && !errors.As(err, &permanent) && !errors.As(err, &certificate) &&
+		!errors.Is(err, context.Canceled) &&
+		!strings.Contains(err.Error(), "the server is not Elasticsearch") // from the client, after sending
+}
+
+// isConnectionError reports whether there was no reply, so that another server may do better.
+func isConnectionError(err error) bool {
+	var status *statusError
+	return isTransient(err) && !errors.As(err, &status)
+}
+
+// bulkSend sends a batch. Entries that Elasticsearch is too busy for are sent again. What
+// can't be delivered is reported to OnError.
+func (h *ElasticHook) bulkSend(ctx context.Context, items []bulkItem) {
+	total, rejected := len(items), 0
+	err := h.retry(ctx, func(ctx context.Context) error {
+		resp, err := h.es.Bulk(bulkBody(items), h.es.Bulk.WithContext(ctx), func(r *esapi.BulkRequest) {
+			r.Header = h.requestHeader()
+		})
+		if err != nil {
+			return err
+		}
+		defer closeBody(resp.Header, resp.Body)
+		if err := checkStatus("bulk", resp.StatusCode, resp.Body); err != nil {
+			return err
+		}
+		var reply struct {
+			Errors bool `json:"errors"`
+			Items  []map[string]struct {
+				Status int `json:"status"`
+			} `json:"items"` // in the same order as the request
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&reply); err != nil {
+			// The entries are probably stored already.
+			return permanentError{fmt.Errorf("elasticsearch: can't read the bulk reply: %w", err)}
+		}
+		if !reply.Errors {
+			return nil
+		}
+		var again []bulkItem
+		busy := 0
+		for i, item := range reply.Items {
+			code := 0
+			for _, result := range item { // there is one, under the name of the operation
+				code = result.Status
+			}
+			switch {
+			case i >= len(items) || code < 300:
+			case shouldRetryStatus(code):
+				again, busy = append(again, items[i]), code
+			default:
+				rejected++
+			}
+		}
+		if len(again) == 0 {
+			return nil
+		}
+		items = again
+		return &statusError{op: "bulk", code: busy, body: fmt.Sprintf("%d of %d entries not accepted", len(again), total)}
+	})
+	h.emitErr(err)
+	if rejected > 0 {
+		h.emitErr(fmt.Errorf("elasticsearch: bulk partial failure: %d/%d failed", rejected, total))
+	}
+}
+
+// bulkBody returns the items in the format of the bulk API: for each one the action on a line,
+// then the document on the next.
+func bulkBody(items []bulkItem) io.Reader {
+	var b bytes.Buffer
+	for _, it := range items {
+		b.Write(it.action)
+		b.WriteByte('\n')
+		b.Write(it.src)
+		b.WriteByte('\n')
+	}
+	return bytes.NewReader(b.Bytes())
 }
 
 // ensureIndex creates the index if it does not exist, optionally using h.Schema.
 // h.Schema can include "settings" and/or "mappings".
 func (h *ElasticHook) ensureIndex(ctx context.Context) error {
 	// Exists
-	ex, err := h.es.Indices.Exists([]string{h.Index}, h.indicesExistsWithHeader())
+	ex, err := h.es.Indices.Exists([]string{h.Index}, h.es.Indices.Exists.WithContext(ctx), func(r *esapi.IndicesExistsRequest) {
+		r.Header = h.requestHeader()
+	})
 	if err != nil {
 		return err
 	}
-	defer ex.Body.Close()
-	if ex.StatusCode == 200 {
-		return nil
-	}
-	if ex.StatusCode != 404 {
-		return fmt.Errorf("elasticsearch: index exists check failed: %s", ex.Status())
+	defer closeBody(ex.Header, ex.Body)
+	if ex.StatusCode != http.StatusNotFound {
+		return checkStatus("index exists", ex.StatusCode, ex.Body)
 	}
 
 	var body io.Reader
 	if len(h.Schema) > 0 {
 		buf, err := json.Marshal(h.Schema)
 		if err != nil {
-			return fmt.Errorf("elasticsearch: invalid schema: %w", err)
+			return permanentError{fmt.Errorf("elasticsearch: invalid schema: %w", err)}
 		}
 		body = bytes.NewReader(buf)
 	}
 
-	res, err := h.es.Indices.Create(h.Index, h.indicesCreateWithHeader(), h.indicesCreateWithBody(body))
+	res, err := h.es.Indices.Create(h.Index, h.es.Indices.Create.WithContext(ctx), func(r *esapi.IndicesCreateRequest) {
+		r.Body = body
+		r.Header = h.requestHeader()
+	})
 	if err != nil {
 		return err
 	}
-	defer res.Body.Close()
-	if res.StatusCode >= 300 {
-		b, _ := io.ReadAll(res.Body)
-		return fmt.Errorf("elasticsearch: create index status %s: %s", res.Status(), string(b))
+	defer closeBody(res.Header, res.Body)
+	err = checkStatus("create index", res.StatusCode, res.Body)
+	if err != nil && strings.Contains(err.Error(), "resource_already_exists_exception") {
+		return nil // another process created it in the meantime
 	}
-	return nil
+	return err
 }
 
-func (h *ElasticHook) indicesExistsWithHeader() func(*esapi.IndicesExistsRequest) {
-	if len(h.Header) == 0 {
-		return func(*esapi.IndicesExistsRequest) {}
-	}
-	return func(r *esapi.IndicesExistsRequest) {
-		header := http.Header{}
-		for k, v := range h.Header {
-			header.Add(k, v)
-		}
-		r.Header = header
-	}
-}
-
-func (h *ElasticHook) indicesCreateWithHeader() func(*esapi.IndicesCreateRequest) {
-	if len(h.Header) == 0 {
-		return func(*esapi.IndicesCreateRequest) {}
-	}
-	return func(r *esapi.IndicesCreateRequest) {
-		header := http.Header{}
-		for k, v := range h.Header {
-			header.Add(k, v)
-		}
-		r.Header = header
-	}
-}
-
-func (h *ElasticHook) indicesCreateWithBody(body io.Reader) func(*esapi.IndicesCreateRequest) {
-	return func(r *esapi.IndicesCreateRequest) {
-		if body != nil {
-			r.Body = body
-		}
-		if len(h.Header) > 0 {
-			header := http.Header{}
-			for k, v := range h.Header {
-				header.Add(k, v)
-			}
-			r.Header = header
+// drop passes entries that were never sent to the OnDrop handler if configured. Only Close uses
+// it, so the handler gets one entry after the other.
+func (h *ElasticHook) drop(items ...bulkItem) {
+	for _, it := range items {
+		if it.entry != nil {
+			h.OnDrop(it.entry)
 		}
 	}
 }
 
 // emitErr passes errors to the OnError handler if configured
 func (h *ElasticHook) emitErr(err error) {
-	if h.OnError != nil && err != nil {
+	if err != nil && h.OnError != nil && !h.handlers.muted.Load() {
 		h.OnError(err)
 	}
 }
 
+// backoff returns how long to wait after a failed attempt (from 0): min, then twice as long
+// each time, up to max. The defaults are 200ms and 2s.
 func backoff(attempt int, min, max time.Duration) time.Duration {
 	if min <= 0 {
 		min = 200 * time.Millisecond
 	}
-	if max <= 0 || max < min {
+	if max <= 0 {
 		max = 2 * time.Second
+		if min > max {
+			max = min
+		}
 	}
-	d := min << attempt
+	d := min
+	for ; attempt > 0 && d < max; attempt-- {
+		d *= 2
+	}
 	if d > max {
 		d = max
 	}
@@ -664,11 +695,6 @@ func shouldRetryStatus(code int) bool {
 	default:
 		return false
 	}
-}
-
-func isTempNetErr(err error) bool {
-	var nerr net.Error
-	return errors.As(err, &nerr) && nerr.Timeout()
 }
 
 // Helper for integer defaults
@@ -723,7 +749,14 @@ type LegacyElasticHook struct {
 	RetryMax     int
 	RetryWaitMin time.Duration
 	RetryWaitMax time.Duration
+
+	clientOnce sync.Once
+	client     *http.Client // Client with the settings above, see httpClient
+	clientErr  error
 }
+
+// legacyTimeout limits each request, unless the caller brings their own client.
+const legacyTimeout = 5 * time.Second
 
 // buildEndpoint returns the URL to POST the log to.
 func (h *LegacyElasticHook) buildEndpoint() (string, error) {
@@ -741,36 +774,55 @@ func (h *LegacyElasticHook) buildEndpoint() (string, error) {
 	return fmt.Sprintf("%s/%s/%s", base, url.PathEscape(h.Index), url.PathEscape(docType)), nil
 }
 
-// prepareClient ensures the HTTP client and transport are initialized with TLS settings if needed.
-func (h *LegacyElasticHook) prepareClient() {
-	if h.Client == nil {
-		h.Client = &http.Client{Timeout: 5 * time.Second}
-	}
-	needsTLS := h.TLSConfig != nil || h.InsecureSkipVerify
-	if !needsTLS {
-		return
-	}
-	tr, ok := h.Client.Transport.(*http.Transport)
-	if !ok || tr == nil {
-		tr = &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
-			DialContext: (&net.Dialer{
-				Timeout:   30 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
-			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          100,
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second,
+// httpClient returns the client to send with. It applies the TLS settings to a copy of
+// Client, because the caller may use Client for other things too.
+func (h *LegacyElasticHook) httpClient() (*http.Client, error) {
+	h.clientOnce.Do(func() {
+		c := http.Client{Timeout: legacyTimeout}
+		if h.Client != nil {
+			c = *h.Client
 		}
+		if h.TLSConfig != nil || h.InsecureSkipVerify {
+			tlsConfig := &tls.Config{}
+			if h.TLSConfig != nil {
+				tlsConfig = h.TLSConfig.Clone()
+			}
+			if h.InsecureSkipVerify {
+				tlsConfig.InsecureSkipVerify = true //nolint:gosec
+			}
+			tr, standard := c.Transport.(*http.Transport)
+			switch {
+			case c.Transport == nil || standard && tr == nil:
+				c.Transport = tlsTransport(tlsConfig)
+			case standard:
+				tr = tr.Clone()
+				tr.TLSClientConfig = tlsConfig
+				c.Transport = tr
+			default:
+				h.clientErr = errors.New("elasticsearch: can't add TLS settings to the custom Transport in Client, set them there")
+			}
+		}
+		c.CheckRedirect = keepPost(c.CheckRedirect)
+		h.client = &c
+	})
+	return h.client, h.clientErr
+}
+
+// keepPost stops at a redirect that turns the POST into a GET. Following it would lose the
+// entry, although the reply may look like a success.
+func keepPost(next func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if req.Method != http.MethodPost {
+			return http.ErrUseLastResponse
+		}
+		if next != nil {
+			return next(req, via)
+		}
+		if len(via) >= 10 { // like Go's own check
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
 	}
-	if h.TLSConfig != nil {
-		tr.TLSClientConfig = h.TLSConfig
-	} else if h.InsecureSkipVerify {
-		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec
-	}
-	h.Client.Transport = tr
 }
 
 // setAuth applies the appropriate Authorization headers or basic auth to the request.
@@ -791,54 +843,26 @@ func (h *LegacyElasticHook) setAuth(req *http.Request) {
 
 // doWithRetry executes the request with a simple exponential backoff retry policy.
 func (h *LegacyElasticHook) doWithRetry(req *http.Request) (*http.Response, error) {
-	max := h.RetryMax
-	if max < 0 {
-		max = 0
+	client, err := h.httpClient()
+	if err != nil {
+		return nil, err
 	}
-	waitMin := h.RetryWaitMin
-	if waitMin <= 0 {
-		waitMin = 200 * time.Millisecond
-	}
-	waitMax := h.RetryWaitMax
-	if waitMax <= 0 || waitMax < waitMin {
-		waitMax = 2 * time.Second
-	}
-
-	var attempt int
-	backoffDur := waitMin
-	for {
-		resp, err := h.Client.Do(req)
-		if err != nil {
-			var nerr net.Error
-			if attempt < max && errors.As(err, &nerr) && nerr.Timeout() {
-				time.Sleep(backoffDur)
-				attempt++
-				if backoffDur < waitMax {
-					backoffDur *= 2
-					if backoffDur > waitMax {
-						backoffDur = waitMax
-					}
-				}
-				continue
-			}
+	for attempt := 0; ; attempt++ {
+		resp, err := client.Do(req)
+		transient := isTransient(err) || err == nil && shouldRetryStatus(resp.StatusCode)
+		if !transient || attempt >= h.RetryMax {
+			return resp, err
+		}
+		if err == nil {
+			closeBody(resp.Header, resp.Body)
+		}
+		if !pause(req.Context(), backoff(attempt, h.RetryWaitMin, h.RetryWaitMax)) {
+			return nil, req.Context().Err()
+		}
+		// The failed attempt used up the body, so start it over.
+		if req.Body, err = req.GetBody(); err != nil {
 			return nil, err
 		}
-
-		if resp.StatusCode == 429 || resp.StatusCode == 502 || resp.StatusCode == 503 || resp.StatusCode == 504 {
-			if attempt < max {
-				_ = resp.Body.Close()
-				time.Sleep(backoffDur)
-				attempt++
-				if backoffDur < waitMax {
-					backoffDur *= 2
-					if backoffDur > waitMax {
-						backoffDur = waitMax
-					}
-				}
-				continue
-			}
-		}
-		return resp, nil
 	}
 }
 
@@ -848,9 +872,8 @@ func (h *LegacyElasticHook) Fire(ctx context.Context, e *Entry) error {
 	if err != nil {
 		return err
 	}
-	h.prepareClient()
-
-	body, err := h.Formatter.Format(e)
+	formatter := orJSON(h.Formatter)
+	body, err := formatter.Format(e)
 	if err != nil {
 		return err
 	}
@@ -866,11 +889,13 @@ func (h *LegacyElasticHook) Fire(ctx context.Context, e *Entry) error {
 		}
 	}
 
-	ct := h.Formatter.ContentType()
+	ct := formatter.ContentType()
 	if ct == "" {
 		ct = "application/json"
 	}
-	req.Header.Set("Content-Type", ct)
+	if req.Header.Get("Content-Type") == "" {
+		req.Header.Set("Content-Type", ct)
+	}
 
 	h.setAuth(req)
 
@@ -878,7 +903,7 @@ func (h *LegacyElasticHook) Fire(ctx context.Context, e *Entry) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer closeBody(resp.Header, resp.Body)
 
 	if resp.StatusCode >= 300 {
 		return errors.New("elasticsearch returned status " + resp.Status)

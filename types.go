@@ -18,6 +18,8 @@ type Entry struct {
 	TraceID string // optional: for telemetry correlation
 	SpanID  string // optional: for telemetry correlation
 	Context context.Context
+
+	formatter Formatter // the logger's formatter, for hooks that were created without one
 }
 
 // Clone makes a shallow copy of fields to avoid mutation.
