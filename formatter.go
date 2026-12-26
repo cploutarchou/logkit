@@ -50,12 +50,15 @@ type TextFormatter struct {
 	Color      bool
 }
 
+// NewTextFormatter returns a TextFormatter with RFC 3339 times and a colored level.
 func NewTextFormatter() *TextFormatter {
 	return &TextFormatter{TimeLayout: time.RFC3339Nano, Color: true}
 }
 
+// ContentType returns text/plain.
 func (f *TextFormatter) ContentType() string { return "text/plain" }
 
+// Format returns the entry as one line: time, level, message, and the fields sorted by name.
 func (f *TextFormatter) Format(e *Entry) ([]byte, error) {
 	var b bytes.Buffer
 	ts := e.Time.Format(f.TimeLayout)
@@ -116,8 +119,10 @@ func NewJSONFormatter() *JSONFormatter {
 	return &JSONFormatter{}
 }
 
+// ContentType returns application/json.
 func (j JSONFormatter) ContentType() string { return "application/json" }
 
+// Format returns the entry as a JSON object. Errors in fields are written as their message.
 func (j JSONFormatter) Format(e *Entry) ([]byte, error) {
 	m := map[string]any{
 		"ts":      e.Time.Format(time.RFC3339Nano),

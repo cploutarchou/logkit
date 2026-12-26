@@ -13,8 +13,10 @@ type Metrics struct {
 	counters map[string]uint64
 }
 
+// NewMetrics returns Metrics without any counters. A counter appears when it is first used.
 func NewMetrics() *Metrics { return &Metrics{counters: map[string]uint64{}} }
 
+// Inc adds delta to a counter. The logger uses logkit_emitted, logkit_errors and logkit_dropped.
 func (m *Metrics) Inc(name string, delta uint64) {
 	m.mu.Lock()
 	if m.counters == nil {
@@ -24,6 +26,7 @@ func (m *Metrics) Inc(name string, delta uint64) {
 	m.mu.Unlock()
 }
 
+// Handler returns an HTTP handler that serves the counters in the Prometheus text format.
 func (m *Metrics) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
