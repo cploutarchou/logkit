@@ -10,7 +10,7 @@ logkit needs Go 1.26 or later.
 go get github.com/cploutarchou/logkit
 ```
 
-This is a beta, so the API can still change before v1.0.0.
+Versions follow [semantic versioning](https://semver.org): updates within v1 don't break the public API.
 
 All hooks live in one package, so importing logkit also brings in the Kafka, Elasticsearch and RabbitMQ clients, even if you only log to the console.
 
