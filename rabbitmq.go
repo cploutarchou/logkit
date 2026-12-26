@@ -8,25 +8,31 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
+// RabbitMQHook publishes each entry to a RabbitMQ exchange while the caller waits. The exchange
+// must already exist. The hook doesn't reconnect: if the connection drops, open a new channel
+// and pass it to SetChannel.
 type RabbitMQHook struct {
 	Channel         *amqp.Channel // use SetChannel to replace it while logging
 	Exchange        string
-	ExchangeField   string
-	RoutingKeyField string
-	RoutingKeyFunc  func(*Entry) string
-	Formatter       Formatter
+	ExchangeField   string              // if an entry has this field, it names the exchange to use instead
+	RoutingKeyField string              // the field that holds the routing key
+	RoutingKeyFunc  func(*Entry) string // computes the routing key, used instead of RoutingKeyField
+	Formatter       Formatter           // default JSONFormatter
 
-	Mandatory bool
+	Mandatory bool // ask RabbitMQ to return messages that no queue receives
 
 	// Publishing is the template for each message. Its content type is the formatter's, unless
 	// you set another one than application/json.
 	Publishing amqp.Publishing
 
+	// BuildPublishing can change each message before it is sent. base is a copy of Publishing
+	// with the entry as its body.
 	BuildPublishing func(ctx context.Context, e *Entry, body []byte, base amqp.Publishing) amqp.Publishing
 
 	mu sync.RWMutex // guards Channel
 }
 
+// NewRabbitMQHook returns a hook that publishes entries as persistent JSON messages.
 func NewRabbitMQHook(ch *amqp.Channel, exchange string) *RabbitMQHook {
 	return &RabbitMQHook{
 		Channel:   ch,
@@ -40,6 +46,7 @@ func NewRabbitMQHook(ch *amqp.Channel, exchange string) *RabbitMQHook {
 	}
 }
 
+// WithRoutingKeyField takes the routing key of each message from the given field.
 func (h *RabbitMQHook) WithRoutingKeyField(field string) *RabbitMQHook {
 	h.RoutingKeyField = field
 	return h
@@ -53,6 +60,7 @@ func (h *RabbitMQHook) SetChannel(ch *amqp.Channel) {
 	h.Channel = ch
 }
 
+// Fire publishes the entry and returns an error if that isn't possible.
 func (h *RabbitMQHook) Fire(ctx context.Context, e *Entry) error {
 	h.mu.RLock()
 	channel := h.Channel

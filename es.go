@@ -709,10 +709,9 @@ func maxInt(v, def int) int {
 // Optional legacy HTTP-only hook (no official ES client).
 // -----------------------------------------------------------------------------
 
-// LegacyElasticHook posts JSON logs to a generic HTTP ingestion endpoint or Elasticsearch
-// without pulling in the official client. It supports TLS, Basic/ApiKey/Bearer auth,
-// simple retries, and ES 7/8-style index paths. This exists for users who prefer
-// a minimal dependency footprint or who need to hit non-ES-compatible endpoints.
+// LegacyElasticHook posts each entry to an HTTP endpoint while the caller waits. It doesn't
+// use the official Elasticsearch client, so it also works with other servers. It supports
+// TLS, Basic/ApiKey/Bearer auth, simple retries, and ES 7/8-style index paths.
 type LegacyElasticHook struct {
 	// Direct endpoint to POST to (e.g., https://host:9200/logs/_doc).
 	// If empty, the endpoint is built from BaseURL, Index, and DocumentType.

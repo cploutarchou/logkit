@@ -9,6 +9,7 @@ type Aggregator struct {
 	keyCounts   map[string]uint64 // counts of field keys occurrence
 }
 
+// NewAggregator returns an empty Aggregator. Pass it to Builder.Aggregator.
 func NewAggregator() *Aggregator {
 	return &Aggregator{
 		levelCounts: map[Level]uint64{},
@@ -16,6 +17,7 @@ func NewAggregator() *Aggregator {
 	}
 }
 
+// Observe counts an entry. The logger calls it for each entry at or above its minimum level.
 func (a *Aggregator) Observe(e *Entry) {
 	a.mu.Lock()
 	if a.levelCounts == nil {
@@ -28,6 +30,8 @@ func (a *Aggregator) Observe(e *Entry) {
 	a.mu.Unlock()
 }
 
+// Snapshot returns copies of the counts so far: entries per level, and how often each field
+// name was used.
 func (a *Aggregator) Snapshot() (map[Level]uint64, map[string]uint64) {
 	a.mu.RLock()
 	lc := make(map[Level]uint64, len(a.levelCounts))

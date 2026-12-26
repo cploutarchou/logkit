@@ -61,15 +61,26 @@ type Builder struct {
 	agg       *Aggregator
 }
 
+// New returns a Builder for a logger that discards entries below Info and isn't async. Set at
+// least a Hook, because a logger without one doesn't write anything.
 func New() *Builder {
 	return &Builder{minLevel: Info, formatter: NewTextFormatter(), queueSize: 1024, workers: runtime.NumCPU()}
 }
 
+// Level sets the minimum level. Entries below it are discarded. The default is Info.
 func (b *Builder) Level(l Level) *Builder { b.minLevel = l; return b }
 
 // Formatter sets the format for console and file hooks that were created without one.
 func (b *Builder) Formatter(f Formatter) *Builder { b.formatter = f; return b }
-func (b *Builder) Hook(h Hook) *Builder           { b.hook = h; return b }
+
+// Hook sets where entries go. A logger has one hook, so calling this again replaces it. Use
+// NewMultiHook for several.
+func (b *Builder) Hook(h Hook) *Builder { b.hook = h; return b }
+
+// Async makes log calls return without waiting for the hook. Up to queueSize entries wait for
+// the given number of workers, and further ones are dropped and counted in logkit_dropped.
+// Values of 0 or less mean 1024 entries and one worker per CPU. Call Logger.Close at the end
+// to write what is still queued.
 func (b *Builder) Async(queueSize, workers int) *Builder {
 	b.async = true
 	b.queueSize = queueSize
@@ -79,9 +90,15 @@ func (b *Builder) Async(queueSize, workers int) *Builder {
 
 // CloseTimeout limits how long Close waits for queued entries in async mode (default 5s).
 func (b *Builder) CloseTimeout(limit time.Duration) *Builder { b.limit = limit; return b }
-func (b *Builder) Metrics(m *Metrics) *Builder               { b.metrics = m; return b }
-func (b *Builder) Aggregator(a *Aggregator) *Builder         { b.agg = a; return b }
 
+// Metrics sets the counters to use, for example to share them between loggers or to serve them
+// with Metrics.Handler.
+func (b *Builder) Metrics(m *Metrics) *Builder { b.metrics = m; return b }
+
+// Aggregator sets where entries are counted by level and field name.
+func (b *Builder) Aggregator(a *Aggregator) *Builder { b.agg = a; return b }
+
+// Build returns the logger. If Async is set, it also starts the workers.
 func (b *Builder) Build() *Logger {
 	l := &Logger{
 		minLevel:  b.minLevel,
@@ -232,10 +249,20 @@ func (l *Logger) dispatch(e *Entry) error {
 	return err
 }
 
+// Trace logs at the Trace level. Like the methods for the other levels, it discards the hook's
+// error. Use Log to get it.
 func (l *Logger) Trace(ctx context.Context, msg string, f Fields) { _ = l.Log(ctx, Trace, msg, f) }
+
+// Debug logs at the Debug level.
 func (l *Logger) Debug(ctx context.Context, msg string, f Fields) { _ = l.Log(ctx, Debug, msg, f) }
-func (l *Logger) Info(ctx context.Context, msg string, f Fields)  { _ = l.Log(ctx, Info, msg, f) }
-func (l *Logger) Warn(ctx context.Context, msg string, f Fields)  { _ = l.Log(ctx, Warn, msg, f) }
+
+// Info logs at the Info level.
+func (l *Logger) Info(ctx context.Context, msg string, f Fields) { _ = l.Log(ctx, Info, msg, f) }
+
+// Warn logs at the Warn level.
+func (l *Logger) Warn(ctx context.Context, msg string, f Fields) { _ = l.Log(ctx, Warn, msg, f) }
+
+// Error logs at the Error level.
 func (l *Logger) Error(ctx context.Context, msg string, f Fields) { _ = l.Log(ctx, Error, msg, f) }
 
 // Fatal logs at the Fatal level. It does not exit the program.
