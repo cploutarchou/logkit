@@ -2,7 +2,10 @@ package logkit
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"time"
 )
@@ -12,16 +15,37 @@ type Logger struct {
 	minLevel  Level
 	formatter Formatter
 	hook      Hook
+	fields    Fields // added to every entry, see WithFields
 
-	asyncCh chan *Entry
-	workers int
-	stopCh  chan struct{}
-	stopped chan struct{}
+	async *asyncWorkers // nil unless Async is enabled; shared with loggers made by WithFields
 
 	metrics *Metrics
 	agg     *Aggregator
+}
 
-	mu sync.RWMutex
+// asyncWorkers passes queued entries to the hook in the background.
+type asyncWorkers struct {
+	queue   *queue[*Entry]
+	running sync.WaitGroup
+	ctx     context.Context // ends when Close gives up
+	cancel  context.CancelFunc
+	limit   time.Duration // how long Close waits
+	closing closer
+}
+
+// asyncContext is the context of a queued entry. It has the values of the caller's context,
+// but doesn't end with it: the caller may be done before a worker gets to the entry, which
+// still has to be written then. It ends when Close gives up.
+type asyncContext struct {
+	context.Context
+	caller context.Context
+}
+
+func (c asyncContext) Value(key any) any {
+	if v := c.caller.Value(key); v != nil {
+		return v
+	}
+	return c.Context.Value(key)
 }
 
 // Builder builds the Logger with the available options.
@@ -32,6 +56,7 @@ type Builder struct {
 	async     bool
 	queueSize int
 	workers   int
+	limit     time.Duration
 	metrics   *Metrics
 	agg       *Aggregator
 }
@@ -40,7 +65,9 @@ func New() *Builder {
 	return &Builder{minLevel: Info, formatter: NewTextFormatter(), queueSize: 1024, workers: runtime.NumCPU()}
 }
 
-func (b *Builder) Level(l Level) *Builder         { b.minLevel = l; return b }
+func (b *Builder) Level(l Level) *Builder { b.minLevel = l; return b }
+
+// Formatter sets the format for console and file hooks that were created without one.
 func (b *Builder) Formatter(f Formatter) *Builder { b.formatter = f; return b }
 func (b *Builder) Hook(h Hook) *Builder           { b.hook = h; return b }
 func (b *Builder) Async(queueSize, workers int) *Builder {
@@ -49,8 +76,11 @@ func (b *Builder) Async(queueSize, workers int) *Builder {
 	b.workers = workers
 	return b
 }
-func (b *Builder) Metrics(m *Metrics) *Builder       { b.metrics = m; return b }
-func (b *Builder) Aggregator(a *Aggregator) *Builder { b.agg = a; return b }
+
+// CloseTimeout limits how long Close waits for queued entries in async mode (default 5s).
+func (b *Builder) CloseTimeout(limit time.Duration) *Builder { b.limit = limit; return b }
+func (b *Builder) Metrics(m *Metrics) *Builder               { b.metrics = m; return b }
+func (b *Builder) Aggregator(a *Aggregator) *Builder         { b.agg = a; return b }
 
 func (b *Builder) Build() *Logger {
 	l := &Logger{
@@ -75,85 +105,107 @@ func (b *Builder) Build() *Logger {
 		if workers <= 0 {
 			workers = runtime.NumCPU()
 		}
-		l.asyncCh = make(chan *Entry, size)
-		l.workers = workers
-		l.stopCh = make(chan struct{})
-		l.stopped = make(chan struct{})
-		l.startWorkers()
+		l.async = &asyncWorkers{queue: newQueue[*Entry](size), limit: b.limit}
+		if l.async.limit <= 0 {
+			l.async.limit = defaultCloseTimeout
+		}
+		l.async.ctx, l.async.cancel = context.WithCancel(context.Background())
+		l.startWorkers(workers)
 	}
 	return l
 }
 
-func (l *Logger) startWorkers() {
-	var wg sync.WaitGroup
-	wg.Add(l.workers)
-	for i := 0; i < l.workers; i++ {
+func (l *Logger) startWorkers(n int) {
+	l.async.running.Add(n)
+	for i := 0; i < n; i++ {
 		go func() {
-			defer wg.Done()
-			for {
-				select {
-				case e := <-l.asyncCh:
-					if e == nil {
-						continue
-					}
-					_ = l.dispatch(e)
-				case <-l.stopCh:
-					return
-				}
+			defer l.async.running.Done()
+			for e := range l.async.queue.items {
+				l.dispatchQueued(e)
 			}
 		}()
 	}
-	go func() { wg.Wait(); close(l.stopped) }()
 }
 
-// Close gracefully stops the async workers.
+// dispatchQueued is dispatch for a worker. If the hook panics, the code that logged the entry
+// can't recover from that, so it is printed here and doesn't end the program.
+func (l *Logger) dispatchQueued(e *Entry) {
+	defer func() {
+		if r := recover(); r != nil {
+			l.metrics.Inc("logkit_errors", 1)
+			fmt.Fprintf(os.Stderr, "logkit: panic while writing an entry: %v\n%s", r, debug.Stack())
+		}
+	}()
+	_ = l.dispatch(e)
+}
+
+// Close writes the entries that are still queued, then stops the async workers. If that takes
+// longer than the Builder's CloseTimeout, it gives up. Entries that are still queued then, or
+// logged later, are dropped and counted in logkit_dropped.
+// It is safe to call more than once, and does nothing if the logger isn't async.
 func (l *Logger) Close() {
-	if l.stopCh != nil {
-		close(l.stopCh)
-		<-l.stopped
+	a := l.async
+	if a == nil {
+		return
 	}
-}
-
-// WithFields returns a copy logger that will always include provided fields.
-func (l *Logger) WithFields(f Fields) *Logger {
-	cp := *l
-	// wrap hook to inject fields
-	baseHook := l.hook
-	cp.hook = HookFunc(func(ctx context.Context, e *Entry) error {
-		if e.Fields == nil {
-			e.Fields = Fields{}
+	a.closing.run(a.limit, func() {
+		a.queue.close()
+		if waitAtMost(&a.running, a.limit) {
+			return
 		}
-		for k, v := range f {
-			if _, exists := e.Fields[k]; !exists {
-				e.Fields[k] = v
-			}
+		a.cancel() // for hooks that are waiting for something and respect their context
+		for range a.queue.items {
+			l.metrics.Inc("logkit_dropped", 1)
 		}
-		return baseHook.Fire(ctx, e)
 	})
-	return &cp
 }
 
-// Log emits a log entry synchronously.
+// WithFields returns a logger that adds f to every entry. Fields passed to a log call
+// replace shared fields with the same name. Both loggers use the same hook, workers and
+// counters, so closing one also closes the other.
+func (l *Logger) WithFields(f Fields) *Logger {
+	child := *l
+	child.fields = l.addShared(f)
+	return &child
+}
+
+// addShared returns a new set of the logger's shared fields and f, where f wins.
+func (l *Logger) addShared(f Fields) Fields {
+	all := l.fields.Clone()
+	for k, v := range f {
+		all[k] = v
+	}
+	return all
+}
+
+// Log writes an entry and returns the hook's error. In async mode it only queues the
+// entry, so it returns right away without an error.
 func (l *Logger) Log(ctx context.Context, level Level, message string, fields Fields) error {
 	if level < l.minLevel {
 		return nil
 	}
-	e := &Entry{Time: time.Now(), Level: level, Message: message, Fields: fields.Clone(), Context: ctx}
-	// Enrich with trace/span IDs if present in context via fields (simple heuristic)
-	if e.Fields != nil {
-		if v, ok := e.Fields["trace_id"]; ok {
-			e.TraceID = toString(v)
-		}
-		if v, ok := e.Fields["span_id"]; ok {
-			e.SpanID = toString(v)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	fields = l.addShared(fields)
+	if l.async != nil {
+		ctx = asyncContext{Context: l.async.ctx, caller: context.WithoutCancel(ctx)}
+		for name, v := range fields {
+			fields[name] = snapshot(v)
 		}
 	}
+	e := &Entry{Time: time.Now(), Level: level, Message: message, Fields: fields, Context: ctx, formatter: l.formatter}
+	// Enrich with trace/span IDs if present in fields (simple heuristic)
+	if v := e.Fields["trace_id"]; v != nil {
+		e.TraceID = toString(v)
+	}
+	if v := e.Fields["span_id"]; v != nil {
+		e.SpanID = toString(v)
+	}
 	l.agg.Observe(e)
-	if l.asyncCh != nil {
-		select {
-		case l.asyncCh <- e:
-		default:
-			// drop if queue full to keep non-blocking
+	if l.async != nil {
+		if err := l.async.queue.add(e); err != nil {
+			// full or closed: drop the entry to stay non-blocking
 			l.metrics.Inc("logkit_dropped", 1)
 		}
 		return nil
@@ -161,7 +213,8 @@ func (l *Logger) Log(ctx context.Context, level Level, message string, fields Fi
 	return l.dispatch(e)
 }
 
-// LogAsync pushes a log entry to async queue, returns immediately.
+// LogAsync is Log without the returned error. It only returns before the entry is
+// written if the logger is async.
 func (l *Logger) LogAsync(ctx context.Context, level Level, message string, fields Fields) {
 	_ = l.Log(ctx, level, message, fields)
 }
@@ -169,11 +222,6 @@ func (l *Logger) LogAsync(ctx context.Context, level Level, message string, fiel
 func (l *Logger) dispatch(e *Entry) error {
 	if l.hook == nil {
 		return nil
-	}
-	if l.formatter != nil {
-		// If the primary hook is a console/file hook, they will format themselves.
-		// For hooks that expect raw payload (Kafka/ES), they embed their own formatter.
-		_ = l.formatter
 	}
 	err := l.hook.Fire(e.Context, e)
 	if err != nil {
@@ -189,5 +237,9 @@ func (l *Logger) Debug(ctx context.Context, msg string, f Fields) { _ = l.Log(ct
 func (l *Logger) Info(ctx context.Context, msg string, f Fields)  { _ = l.Log(ctx, Info, msg, f) }
 func (l *Logger) Warn(ctx context.Context, msg string, f Fields)  { _ = l.Log(ctx, Warn, msg, f) }
 func (l *Logger) Error(ctx context.Context, msg string, f Fields) { _ = l.Log(ctx, Error, msg, f) }
+
+// Fatal logs at the Fatal level. It does not exit the program.
 func (l *Logger) Fatal(ctx context.Context, msg string, f Fields) { _ = l.Log(ctx, Fatal, msg, f) }
+
+// Panic logs at the Panic level. It does not panic.
 func (l *Logger) Panic(ctx context.Context, msg string, f Fields) { _ = l.Log(ctx, Panic, msg, f) }

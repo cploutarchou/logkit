@@ -3,7 +3,6 @@ package logkit
 import (
 	"context"
 	"math/rand"
-	"time"
 )
 
 // Sampler decides whether to log an entry.
@@ -52,8 +51,4 @@ func (fh FilterHook) Fire(ctx context.Context, e *Entry) error {
 		return nil
 	}
 	return fh.Next.Fire(ctx, e)
-}
-
-func init() {
-	rand.Seed(time.Now().UnixNano())
 }

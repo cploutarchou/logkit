@@ -17,6 +17,9 @@ func NewMetrics() *Metrics { return &Metrics{counters: map[string]uint64{}} }
 
 func (m *Metrics) Inc(name string, delta uint64) {
 	m.mu.Lock()
+	if m.counters == nil {
+		m.counters = map[string]uint64{}
+	}
 	m.counters[name] += delta
 	m.mu.Unlock()
 }

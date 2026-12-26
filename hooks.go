@@ -35,27 +35,26 @@ func (m *MultiHook) Fire(ctx context.Context, e *Entry) error {
 	return firstErr
 }
 
-// ConsoleHook writes formatted logs to an io.Writer (default: os.Stdout)
+// ConsoleHook writes formatted logs to an io.Writer (default: os.Stdout), one per line.
 type ConsoleHook struct {
 	w         io.Writer
 	formatter Formatter
 	mu        sync.Mutex // serialize writes for clean lines
 }
 
+// NewConsoleHook writes to os.Stdout. If formatter is nil, the hook uses the logger's
+// formatter (see Builder.Formatter).
 func NewConsoleHook(formatter Formatter) *ConsoleHook {
-	if formatter == nil {
-		formatter = NewTextFormatter()
-	}
 	return &ConsoleHook{w: os.Stdout, formatter: formatter}
 }
 
 func (c *ConsoleHook) WithWriter(w io.Writer) *ConsoleHook { c.w = w; return c }
 
 func (c *ConsoleHook) Fire(_ context.Context, e *Entry) error {
-	if c.w == nil || c.formatter == nil {
+	if c.w == nil {
 		return errors.New("console hook not properly configured")
 	}
-	b, err := c.formatter.Format(e)
+	b, err := formatLine(c.formatter, e)
 	if err != nil {
 		return err
 	}

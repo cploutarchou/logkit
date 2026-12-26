@@ -18,6 +18,9 @@ func NewAggregator() *Aggregator {
 
 func (a *Aggregator) Observe(e *Entry) {
 	a.mu.Lock()
+	if a.levelCounts == nil {
+		a.levelCounts, a.keyCounts = map[Level]uint64{}, map[string]uint64{}
+	}
 	a.levelCounts[e.Level]++
 	for k := range e.Fields {
 		a.keyCounts[k]++

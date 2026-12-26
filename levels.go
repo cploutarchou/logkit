@@ -16,9 +16,10 @@ const (
 	Warn
 	// Error means a problem happened and some work failed.
 	Error
-	// Fatal means a critical error after which the app will exit.
+	// Fatal means a critical error that the app can't recover from.
+	// Logging at this level doesn't exit the app.
 	Fatal
-	// Panic is a very serious error that triggers a panic.
+	// Panic is the most serious level. Logging at this level doesn't panic.
 	Panic
 )
 

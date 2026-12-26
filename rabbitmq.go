@@ -2,14 +2,14 @@ package logkit
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
+	"sync"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
 type RabbitMQHook struct {
-	Channel         *amqp.Channel
+	Channel         *amqp.Channel // use SetChannel to replace it while logging
 	Exchange        string
 	ExchangeField   string
 	RoutingKeyField string
@@ -18,9 +18,13 @@ type RabbitMQHook struct {
 
 	Mandatory bool
 
+	// Publishing is the template for each message. Its content type is the formatter's, unless
+	// you set another one than application/json.
 	Publishing amqp.Publishing
 
 	BuildPublishing func(ctx context.Context, e *Entry, body []byte, base amqp.Publishing) amqp.Publishing
+
+	mu sync.RWMutex // guards Channel
 }
 
 func NewRabbitMQHook(ch *amqp.Channel, exchange string) *RabbitMQHook {
@@ -41,28 +45,28 @@ func (h *RabbitMQHook) WithRoutingKeyField(field string) *RabbitMQHook {
 	return h
 }
 
+// SetChannel makes the hook publish on another channel, for example after a reconnect.
+// It is safe to call while other goroutines are logging.
+func (h *RabbitMQHook) SetChannel(ch *amqp.Channel) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.Channel = ch
+}
+
 func (h *RabbitMQHook) Fire(ctx context.Context, e *Entry) error {
-	if h.Channel == nil {
+	h.mu.RLock()
+	channel := h.Channel
+	h.mu.RUnlock()
+	if channel == nil {
 		return errors.New("rabbitmq channel not set")
 	}
 	if e == nil {
 		return errors.New("log entry is nil")
 	}
 
-	if h.Formatter == nil {
-		h.Formatter = JSONFormatter{}
-	}
-
 	// Serialize entry
-	var (
-		payload []byte
-		err     error
-	)
-	if h.Formatter != nil {
-		payload, err = h.Formatter.Format(e)
-	} else {
-		payload, err = json.Marshal(e)
-	}
+	formatter := orJSON(h.Formatter)
+	payload, err := formatter.Format(e)
 	if err != nil {
 		return err
 	}
@@ -84,15 +88,21 @@ func (h *RabbitMQHook) Fire(ctx context.Context, e *Entry) error {
 		}
 	}
 
+	const maxName = 255 // the client would cut longer names without an error
+	if len(exchange) > maxName || len(routingKey) > maxName {
+		return errors.New("rabbitmq: exchange or routing key is longer than 255 bytes")
+	}
+
 	// Build base publishing (copy template, then set Body)
 	base := h.Publishing
-	// Ensure that the Headers map is non-nil to allow additions in BuildPublishing.
-	if base.Headers == nil {
-		base.Headers = amqp.Table{}
-	}
+	// Copy the headers too, so that what BuildPublishing changes stays with this entry.
+	base.Headers = cloneTable(base.Headers)
 	base.Body = payload
-	if base.ContentType == "" {
-		base.ContentType = "application/json"
+	const jsonType = "application/json"
+	if base.ContentType == "" || base.ContentType == jsonType { // not chosen by the caller
+		if base.ContentType = formatter.ContentType(); base.ContentType == "" {
+			base.ContentType = jsonType
+		}
 	}
 
 	pub := base
@@ -106,9 +116,21 @@ func (h *RabbitMQHook) Fire(ctx context.Context, e *Entry) error {
 			pub.Headers = amqp.Table{}
 		}
 		if pub.ContentType == "" {
-			pub.ContentType = "application/json"
+			pub.ContentType = base.ContentType
 		}
 	}
 
-	return h.Channel.PublishWithContext(ctx, exchange, routingKey, h.Mandatory, false, pub)
+	return channel.PublishWithContext(ctx, exchange, routingKey, h.Mandatory, false, pub)
+}
+
+// cloneTable copies a header table and the tables in it. It never returns nil.
+func cloneTable(t amqp.Table) amqp.Table {
+	out := make(amqp.Table, len(t))
+	for name, v := range t {
+		if nested, ok := v.(amqp.Table); ok {
+			v = cloneTable(nested)
+		}
+		out[name] = v
+	}
+	return out
 }

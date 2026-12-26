@@ -15,7 +15,36 @@ type Formatter interface {
 	ContentType() string
 }
 
-// TextFormatter is a simple human-readable formatter with optional color.
+// formatLine formats e for an output that holds one entry per line. It uses the logger's
+// formatter if f is nil, and adds the line break if the formatter leaves it out.
+func formatLine(f Formatter, e *Entry) ([]byte, error) {
+	if f == nil {
+		f = e.formatter
+	}
+	if f == nil { // the entry didn't come from a Logger
+		f = NewTextFormatter()
+	}
+	b, err := f.Format(e)
+	if err != nil || len(b) == 0 || b[len(b)-1] == '\n' {
+		return b, err
+	}
+	return append(b[:len(b):len(b)], '\n'), nil // copies b, which may belong to the formatter
+}
+
+// orJSON returns f, or JSONFormatter if f is nil.
+func orJSON(f Formatter) Formatter {
+	if f == nil {
+		return JSONFormatter{}
+	}
+	return f
+}
+
+// lineBreaks escapes line breaks. Otherwise a message or field from outside could contain
+// something that looks like another entry.
+var lineBreaks = strings.NewReplacer("\n", `\n`, "\r", `\r`)
+
+// TextFormatter is a simple human-readable formatter with optional color. It writes one line
+// per entry, so line breaks in the entry are escaped.
 type TextFormatter struct {
 	TimeLayout string
 	Color      bool
@@ -71,11 +100,15 @@ func (f *TextFormatter) Format(e *Entry) ([]byte, error) {
 			b.WriteString(fmt.Sprint(e.Fields[k]))
 		}
 	}
+	if bytes.ContainsAny(b.Bytes(), "\r\n") {
+		return append([]byte(lineBreaks.Replace(b.String())), '\n'), nil
+	}
 	b.WriteByte('\n')
 	return b.Bytes(), nil
 }
 
-// JSONFormatter outputs entries as JSON lines.
+// JSONFormatter outputs an entry as a JSON object, without a line break after it.
+// The console and file hooks add one.
 type JSONFormatter struct{}
 
 // NewJSONFormatter returns a new JSONFormatter.
@@ -92,7 +125,7 @@ func (j JSONFormatter) Format(e *Entry) ([]byte, error) {
 		"message": e.Message,
 	}
 	if len(e.Fields) > 0 {
-		m["fields"] = e.Fields
+		m["fields"] = jsonFields(e.Fields)
 	}
 	if e.Caller != "" {
 		m["caller"] = e.Caller
@@ -104,6 +137,38 @@ func (j JSONFormatter) Format(e *Entry) ([]byte, error) {
 		m["span_id"] = e.SpanID
 	}
 	return json.Marshal(m)
+}
+
+// jsonFields replaces errors with their message. encoding/json writes most of them as {}.
+func jsonFields(f Fields) Fields {
+	var out Fields // a copy of f, made only if something has to change
+	for k, v := range f {
+		var text any
+		switch v := v.(type) {
+		case json.Marshaler:
+			continue
+		case error:
+			text = toString(v)
+		case []error:
+			texts := make([]any, len(v))
+			for i, err := range v {
+				if err != nil {
+					texts[i] = toString(err)
+				}
+			}
+			text = texts
+		default:
+			continue
+		}
+		if out == nil {
+			out = f.Clone()
+		}
+		out[k] = text
+	}
+	if out == nil {
+		return f
+	}
+	return out
 }
 
 func colorForLevel(l Level, s string) string {

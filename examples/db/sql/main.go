@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"database/sql/driver"
+	"database/sql"
 	"fmt"
 	"time"
 
@@ -13,8 +13,10 @@ import (
 // for ExecContext. This allows wiring any real SQL driver without importing
 // it here in the example.
 type DBExecContext interface {
-	ExecContext(ctx context.Context, query string, args ...any) (driver.Result, error)
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
+
+var _ DBExecContext = (*sql.DB)(nil) // a real database works too
 
 // SQLHook is an example Hook that writes log entries into an SQL table.
 // Schema suggestion:
@@ -40,7 +42,7 @@ func (h SQLHook) Fire(ctx context.Context, e *logkit.Entry) error {
 // instead of executing it. You need to replace it with the real *sql.DB in production.
 type mockDB struct{}
 
-func (m mockDB) ExecContext(_ context.Context, query string, args ...any) (driver.Result, error) {
+func (m mockDB) ExecContext(_ context.Context, query string, args ...any) (sql.Result, error) {
 	fmt.Printf("SQL EXEC: %s\nARGS: %v\n", query, args)
 	return mockResult(1), nil
 }
